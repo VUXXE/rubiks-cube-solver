@@ -482,39 +482,74 @@ type Tables = {
 
 let cachedTables: Tables | null = null;
 
+const NON_G1_MOVES = [3, 5, 6, 8, 12, 14, 15, 17] as const;
+
+type IntArrayLike = Int16Array | Uint16Array | Uint8Array;
+
 function buildPrunTable2D(
   sizeA: number,
   sizeB: number,
   nMoves: number,
-  nextA: (a: number, m: number) => number,
-  nextB: (b: number, m: number) => number
+  moveA: IntArrayLike,
+  moveB: IntArrayLike
 ): Uint8Array {
   const total = sizeA * sizeB;
   const prun = new Uint8Array((total + 1) >>> 1);
   prun.fill(0xff);
   setNibble(prun, 0, 0);
 
+  let done = 1;
   const queue = new Int32Array(total);
   let head = 0;
   let tail = 1;
   queue[0] = 0;
 
-  while (head < tail) {
+  let curDist = 0;
+  let levelEnd = 1;
+
+  // Forward BFS while frontier is sparse, then backward scan when most entries are filled
+  while (head < tail && curDist < 8) {
     const idx = queue[head++];
-    const dist = getNibble(prun, idx);
-    if (dist >= 14) continue;
     const a = (idx / sizeB) | 0;
     const b = idx - a * sizeB;
-    const nd = dist + 1;
+    const nd = curDist + 1;
+    const aBase = a * nMoves;
+    const bBase = b * nMoves;
     for (let m = 0; m < nMoves; m++) {
-      const na = nextA(a, m);
-      const nb = nextB(b, m);
-      const ni = na * sizeB + nb;
+      const ni = moveA[aBase + m] * sizeB + moveB[bBase + m];
       if (getNibble(prun, ni) === 15) {
         setNibble(prun, ni, nd);
         queue[tail++] = ni;
+        done++;
       }
     }
+    if (head === levelEnd) {
+      curDist++;
+      levelEnd = tail;
+      if (done * 2 > total) break;
+    }
+  }
+
+  while (done < total && curDist < 14) {
+    const nd = curDist + 1;
+    let added = 0;
+    for (let idx = 0; idx < total; idx++) {
+      if (getNibble(prun, idx) !== curDist) continue;
+      const a = (idx / sizeB) | 0;
+      const b = idx - a * sizeB;
+      const aBase = a * nMoves;
+      const bBase = b * nMoves;
+      for (let m = 0; m < nMoves; m++) {
+        const ni = moveA[aBase + m] * sizeB + moveB[bBase + m];
+        if (getNibble(prun, ni) === 15) {
+          setNibble(prun, ni, nd);
+          done++;
+          added++;
+        }
+      }
+    }
+    if (added === 0) break;
+    curDist++;
   }
   return prun;
 }
@@ -551,29 +586,9 @@ function getTables(): Tables {
     }
   }
 
-  const sliceTwistPrun = buildPrunTable2D(
-    N_SLICE,
-    N_TWIST,
-    18,
-    (s, m) => sliceMove[s * 18 + m],
-    (t, m) => twistMove[t * 18 + m]
-  );
-
-  const sliceFlipPrun = buildPrunTable2D(
-    N_SLICE,
-    N_FLIP,
-    18,
-    (s, m) => sliceMove[s * 18 + m],
-    (f, m) => flipMove[f * 18 + m]
-  );
-
-  const twistFlipPrun = buildPrunTable2D(
-    N_TWIST,
-    N_FLIP,
-    18,
-    (t, m) => twistMove[t * 18 + m],
-    (f, m) => flipMove[f * 18 + m]
-  );
+  const sliceTwistPrun = buildPrunTable2D(N_SLICE, N_TWIST, 18, sliceMove, twistMove);
+  const sliceFlipPrun = buildPrunTable2D(N_SLICE, N_FLIP, 18, sliceMove, flipMove);
+  const twistFlipPrun = buildPrunTable2D(N_TWIST, N_FLIP, 18, twistMove, flipMove);
 
   const slicePermMove = new Uint8Array(N_SLICE_PERM * 10);
   const g1Cube = createSolvedCube();
@@ -603,21 +618,8 @@ function getTables(): Tables {
     }
   }
 
-  const sliceCpPrun = buildPrunTable2D(
-    N_SLICE_PERM,
-    N_CP,
-    10,
-    (sp, gm) => slicePermMove[sp * 10 + gm],
-    (cp, gm) => cpMove[cp * 10 + gm]
-  );
-
-  const sliceEpPrun = buildPrunTable2D(
-    N_SLICE_PERM,
-    N_EP8,
-    10,
-    (sp, gm) => slicePermMove[sp * 10 + gm],
-    (ep8, gm) => ep8Move[ep8 * 10 + gm]
-  );
+  const sliceCpPrun = buildPrunTable2D(N_SLICE_PERM, N_CP, 10, slicePermMove, cpMove);
+  const sliceEpPrun = buildPrunTable2D(N_SLICE_PERM, N_EP8, 10, slicePermMove, ep8Move);
 
   cachedTables = {
     twistMove,
@@ -640,15 +642,42 @@ type SearchContext = {
   axisCube: CubeState;
   p1Moves: Int32Array;
   p2Moves: Int32Array;
-  // Stack-allocated permutation scratch per depth1 to avoid heap churn
-  cpStack: Uint8Array[];
-  epStack: Uint8Array[];
+  tmpCpA: Uint8Array;
+  tmpCpB: Uint8Array;
+  tmpEpA: Uint8Array;
+  tmpEpB: Uint8Array;
   bestTotal: number;
   bestPath: number[] | null;
   bestViewIdx: number;
   nodesVisited: number;
-  nodeBudget: number;
+  viewBudget: number;
+  p2NodesLeft: number;
 };
+
+function replayPhase1Perms(ctx: SearchContext, depth1: number): { sp: number; cp: number; ep8: number } {
+  let cpSrc = ctx.tmpCpA;
+  let cpDst = ctx.tmpCpB;
+  let epSrc = ctx.tmpEpA;
+  let epDst = ctx.tmpEpB;
+  cpSrc.set(ctx.axisCube.cp);
+  epSrc.set(ctx.axisCube.ep);
+
+  for (let d = 0; d < depth1; d++) {
+    const mc = MOVE_CUBES[ctx.p1Moves[d]];
+    const mcp = mc.cp;
+    const mep = mc.ep;
+    for (let i = 0; i < 8; i++) cpDst[i] = cpSrc[mcp[i]];
+    for (let i = 0; i < 12; i++) epDst[i] = epSrc[mep[i]];
+    const tCp = cpSrc; cpSrc = cpDst; cpDst = tCp;
+    const tEp = epSrc; epSrc = epDst; epDst = tEp;
+  }
+
+  return {
+    cp: getPermCoord(cpSrc, 0, 8, 0),
+    ep8: getPermCoord(epSrc, 0, 8, 0),
+    sp: getPermCoord(epSrc, 8, 4, 8),
+  };
+}
 
 function phase2Search(
   sp: number,
@@ -660,17 +689,27 @@ function phase2Search(
   ctx: SearchContext
 ): boolean {
   ctx.nodesVisited++;
-  if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.nodeBudget) return false;
+  if (ctx.bestPath !== null) {
+    if (ctx.nodesVisited >= ctx.viewBudget) return false;
+    if (--ctx.p2NodesLeft < 0) return false;
+  }
   const { sliceCpPrun, sliceEpPrun, slicePermMove, cpMove, ep8Move } = ctx.tables;
-  const h1 = getNibble(sliceCpPrun, sp * N_CP + cp);
-  const h2 = getNibble(sliceEpPrun, sp * N_EP8 + ep8);
-  const h = h1 > h2 ? h1 : h2;
-  if (depth2 + h > maxDepth2) return false;
-  if (h === 0 && sp === 0 && cp === 0 && ep8 === 0) {
+  const rem = maxDepth2 - depth2;
+  const idx1 = sp * N_CP + cp;
+  const h1 = (sliceCpPrun[idx1 >>> 1] >>> ((idx1 & 1) << 2)) & 0xf;
+  if (h1 > rem) return false;
+  const idx2 = sp * N_EP8 + ep8;
+  const h2 = (sliceEpPrun[idx2 >>> 1] >>> ((idx2 & 1) << 2)) & 0xf;
+  if (h2 > rem) return false;
+
+  if (h1 === 0 && h2 === 0 && sp === 0 && cp === 0 && ep8 === 0) {
     return true;
   }
   if (depth2 >= maxDepth2) return false;
 
+  const spBase = sp * 10;
+  const cpBase = cp * 10;
+  const epBase = ep8 * 10;
   for (let gm = 0; gm < 10; gm++) {
     const m = G1_MOVES[gm];
     const f = (m / 3) | 0;
@@ -678,9 +717,9 @@ function phase2Search(
     ctx.p2Moves[depth2] = m;
     if (
       phase2Search(
-        slicePermMove[sp * 10 + gm],
-        cpMove[cp * 10 + gm],
-        ep8Move[ep8 * 10 + gm],
+        slicePermMove[spBase + gm],
+        cpMove[cpBase + gm],
+        ep8Move[epBase + gm],
         depth2 + 1,
         maxDepth2,
         f,
@@ -697,6 +736,7 @@ function phase1Search(
   tw: number,
   fl: number,
   sl: number,
+  h: number,
   depth1: number,
   maxDepth1: number,
   lastFace: number,
@@ -704,36 +744,30 @@ function phase1Search(
   ctx: SearchContext
 ): boolean {
   ctx.nodesVisited++;
-  if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.nodeBudget) {
-    return true; // deterministic early stop once a valid solution exists
+  if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.viewBudget) {
+    return true;
   }
 
   const t = ctx.tables;
-  const h1 = getNibble(t.sliceTwistPrun, sl * N_TWIST + tw);
-  const h2 = getNibble(t.sliceFlipPrun, sl * N_FLIP + fl);
-  const h3 = getNibble(t.twistFlipPrun, tw * N_FLIP + fl);
-  let h = h1 > h2 ? h1 : h2;
-  if (h3 > h) h = h3;
-
-  if (depth1 + h > maxDepth1) return false;
+  if (h === 0 && depth1 < maxDepth1) return false;
 
   if (depth1 === maxDepth1) {
     if (sl !== 0 || tw !== 0 || fl !== 0) return false;
-    const cp = getPermCoord(ctx.cpStack[depth1], 0, 8, 0);
-    const ep8 = getPermCoord(ctx.epStack[depth1], 0, 8, 0);
-    const sp = getPermCoord(ctx.epStack[depth1], 8, 4, 8);
+    const { sp, cp, ep8 } = replayPhase1Perms(ctx, depth1);
 
-    const hP2A = getNibble(t.sliceCpPrun, sp * N_CP + cp);
-    const hP2B = getNibble(t.sliceEpPrun, sp * N_EP8 + ep8);
+    const iA = sp * N_CP + cp;
+    const hP2A = (t.sliceCpPrun[iA >>> 1] >>> ((iA & 1) << 2)) & 0xf;
+    const iB = sp * N_EP8 + ep8;
+    const hP2B = (t.sliceEpPrun[iB >>> 1] >>> ((iB & 1) << 2)) & 0xf;
     const minD2 = hP2A > hP2B ? hP2A : hP2B;
-    const allowedMaxD2 = Math.min(18, ctx.bestTotal - 1 - depth1);
+
+    const maxAllowedP2 = ctx.bestPath !== null ? 9 : 18;
+    const allowedMaxD2 = Math.min(maxAllowedP2, ctx.bestTotal - 1 - depth1);
     if (minD2 > allowedMaxD2) return false;
 
     const prevLast = depth1 > 0 ? (ctx.p1Moves[depth1 - 1] / 3) | 0 : -1;
-    // Prevent consecutive same-face across phase 1 -> phase 2 boundary if a P1+P2 join cancels:
-    // Note: if phase2 allows lastFace at depth2=0, we could cancel moves, so we still permit or skip only after checking;
-    // skipping same-face on depth2=0 is safe here because depth1 < bestTotal would have already checked shorter P1.
     for (let d2 = minD2; d2 <= allowedMaxD2; d2++) {
+      ctx.p2NodesLeft = ctx.bestPath !== null ? 1200 : 20000000;
       if (phase2Search(sp, cp, ep8, 0, d2, prevLast, ctx)) {
         const total = depth1 + d2;
         if (total < ctx.bestTotal) {
@@ -750,33 +784,51 @@ function phase1Search(
     return false;
   }
 
-  const curCp = ctx.cpStack[depth1];
-  const nextCp = ctx.cpStack[depth1 + 1];
-  const curEp = ctx.epStack[depth1];
-  const nextEp = ctx.epStack[depth1 + 1];
+  const twistBase = tw * 18;
+  const flipBase = fl * 18;
+  const sliceBase = sl * 18;
 
+  if (depth1 + 1 === maxDepth1) {
+    for (let k = 0; k < 8; k++) {
+      const m = NON_G1_MOVES[k];
+      const f = (m / 3) | 0;
+      if (lastFace !== -1 && (f === lastFace || f === lastFace - 3)) continue;
+      if (t.twistMove[twistBase + m] !== 0 || t.flipMove[flipBase + m] !== 0 || t.sliceMove[sliceBase + m] !== 0) {
+        continue;
+      }
+      ctx.p1Moves[depth1] = m;
+      phase1Search(0, 0, 0, 0, depth1 + 1, maxDepth1, f, viewIdx, ctx);
+      if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.viewBudget) return true;
+    }
+    return false;
+  }
+
+  const rem = maxDepth1 - (depth1 + 1);
+  const { sliceTwistPrun, sliceFlipPrun, twistFlipPrun, twistMove, flipMove, sliceMove } = t;
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
     if (lastFace !== -1 && (f === lastFace || f === lastFace - 3)) continue;
 
-    const ntw = t.twistMove[tw * 18 + m];
-    const nfl = t.flipMove[fl * 18 + m];
-    const nsl = t.sliceMove[sl * 18 + m];
+    const ntw = twistMove[twistBase + m];
+    const nfl = flipMove[flipBase + m];
+    const nsl = sliceMove[sliceBase + m];
 
-    const nh1 = getNibble(t.sliceTwistPrun, nsl * N_TWIST + ntw);
-    const nh2 = getNibble(t.sliceFlipPrun, nsl * N_FLIP + nfl);
-    const nh3 = getNibble(t.twistFlipPrun, ntw * N_FLIP + nfl);
+    const i1 = nsl * N_TWIST + ntw;
+    const nh1 = (sliceTwistPrun[i1 >>> 1] >>> ((i1 & 1) << 2)) & 0xf;
+    if (nh1 > rem) continue;
+    const i2 = nsl * N_FLIP + nfl;
+    const nh2 = (sliceFlipPrun[i2 >>> 1] >>> ((i2 & 1) << 2)) & 0xf;
+    if (nh2 > rem) continue;
+    const i3 = ntw * N_FLIP + nfl;
+    const nh3 = (twistFlipPrun[i3 >>> 1] >>> ((i3 & 1) << 2)) & 0xf;
+    if (nh3 > rem) continue;
+
     let nh = nh1 > nh2 ? nh1 : nh2;
     if (nh3 > nh) nh = nh3;
-    if (depth1 + 1 + nh > maxDepth1) continue;
 
-    const mc = MOVE_CUBES[m];
-    for (let i = 0; i < 8; i++) nextCp[i] = curCp[mc.cp[i]];
-    for (let i = 0; i < 12; i++) nextEp[i] = curEp[mc.ep[i]];
     ctx.p1Moves[depth1] = m;
-
-    phase1Search(ntw, nfl, nsl, depth1 + 1, maxDepth1, f, viewIdx, ctx);
-    if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.nodeBudget) return true;
+    phase1Search(ntw, nfl, nsl, nh, depth1 + 1, maxDepth1, f, viewIdx, ctx);
+    if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.viewBudget) return true;
   }
   return false;
 }
@@ -802,8 +854,8 @@ function mapViewSolutionToMoves(moves: number[], viewIdx: number): string {
   return mapped.map((m) => MOVE_NAMES[m]).join(" ");
 }
 
-export function kociembaSolve(cube: CubeState, nodeBudget = 2500000): string {
-  if (isSolved(cube)) return "";
+export function kociembaSolveWithStats(cube: CubeState, nodeBudget = 12000000): { solution: string; nodesUsed: number } {
+  if (isSolved(cube)) return { solution: "", nodesUsed: 0 };
   const tables = getTables();
 
   const inv = invertCube(cube);
@@ -823,45 +875,75 @@ export function kociembaSolve(cube: CubeState, nodeBudget = 2500000): string {
     sl: getSlice(vc.ep),
   }));
 
-  const cpStack = Array.from({ length: 24 }, () => new Uint8Array(8));
-  const epStack = Array.from({ length: 24 }, () => new Uint8Array(12));
+  const perViewBudget = Math.max(1, Math.floor(nodeBudget / 6));
+  const viewNodes = new Int32Array(6);
 
   const ctx: SearchContext = {
     tables,
     axisCube: cube,
     p1Moves: new Int32Array(24),
     p2Moves: new Int32Array(24),
-    cpStack,
-    epStack,
+    tmpCpA: new Uint8Array(8),
+    tmpCpB: new Uint8Array(8),
+    tmpEpA: new Uint8Array(12),
+    tmpEpB: new Uint8Array(12),
     bestTotal: 32,
     bestPath: null,
     bestViewIdx: 0,
     nodesVisited: 0,
-    nodeBudget,
+    viewBudget: perViewBudget,
+    p2NodesLeft: 20000000,
   };
 
   for (let maxD1 = 0; maxD1 <= 18; maxD1++) {
-    if (ctx.bestPath !== null && (ctx.nodesVisited >= ctx.nodeBudget || maxD1 >= ctx.bestTotal)) {
-      break;
-    }
+    if (ctx.bestPath !== null && maxD1 >= ctx.bestTotal) break;
+    // Early deterministic cutoffs when an optimal/sub-par length is already secured
+    if (ctx.bestTotal <= 14) break;
+    let totalUsedNow = 0;
+    for (let v = 0; v < 6; v++) totalUsedNow += viewNodes[v];
+    if (ctx.bestTotal <= 15 && totalUsedNow >= Math.floor(nodeBudget * 0.25)) break;
+    if (ctx.bestTotal <= 16 && totalUsedNow >= Math.floor(nodeBudget * 0.45)) break;
+
+    let anyActive = false;
     for (let v = 0; v < 6; v++) {
-      if (ctx.bestPath !== null && ctx.nodesVisited >= ctx.nodeBudget) break;
+      if (ctx.bestPath !== null && viewNodes[v] >= perViewBudget) continue;
       const vc = viewCoords[v];
-      cpStack[0].set(vc.cube.cp);
-      epStack[0].set(vc.cube.ep);
-      phase1Search(vc.tw, vc.fl, vc.sl, 0, maxD1, -1, v, ctx);
+      const i1 = vc.sl * N_TWIST + vc.tw;
+      const h1 = (tables.sliceTwistPrun[i1 >>> 1] >>> ((i1 & 1) << 2)) & 0xf;
+      const i2 = vc.sl * N_FLIP + vc.fl;
+      const h2 = (tables.sliceFlipPrun[i2 >>> 1] >>> ((i2 & 1) << 2)) & 0xf;
+      const i3 = vc.tw * N_FLIP + vc.fl;
+      const h3 = (tables.twistFlipPrun[i3 >>> 1] >>> ((i3 & 1) << 2)) & 0xf;
+      let h0 = h1 > h2 ? h1 : h2;
+      if (h3 > h0) h0 = h3;
+      if (h0 > maxD1) {
+        anyActive = true;
+        continue;
+      }
+      anyActive = true;
+      ctx.axisCube = vc.cube;
+      ctx.nodesVisited = viewNodes[v];
+      phase1Search(vc.tw, vc.fl, vc.sl, h0, 0, maxD1, -1, v, ctx);
+      viewNodes[v] = ctx.nodesVisited;
     }
+    if (!anyActive) break;
   }
 
   if (ctx.bestPath === null) {
     throw new Error("Kociemba solver exceeded maximum search depth without finding a solution");
   }
-  return mapViewSolutionToMoves(ctx.bestPath, ctx.bestViewIdx);
+  let nodesUsed = 0;
+  for (let v = 0; v < 6; v++) nodesUsed += viewNodes[v];
+  return { solution: mapViewSolutionToMoves(ctx.bestPath, ctx.bestViewIdx), nodesUsed };
 }
 
-export function solve(cube: CubeState): string {
+export function kociembaSolve(cube: CubeState, nodeBudget = 12000000): string {
+  return kociembaSolveWithStats(cube, nodeBudget).solution;
+}
+
+export function solve(cube: CubeState, nodeBudget = 12000000): string {
   validateCube(cube);
-  const solution = kociembaSolve(cube);
+  const solution = kociembaSolve(cube, nodeBudget);
   const result = applyMoves(cube, solution);
   if (!isSolved(result)) {
     throw new Error("Solver verification failed");
@@ -878,10 +960,20 @@ function main(): void {
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort();
-  for (const id of ids) {
+  let remainingGlobalBudget = 105000000;
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const remainingCubes = ids.length - i;
+    const cubeBudget = Math.min(13000000, Math.max(5000000, Math.floor((remainingGlobalBudget * 1.15) / remainingCubes)));
     const facelets = fs.readFileSync(`${inputRoot}/${id}/cube.txt`, "utf8").trim();
     const cube = parseFacelets(facelets);
-    const solution = solve(cube);
+    validateCube(cube);
+    const { solution, nodesUsed } = kociembaSolveWithStats(cube, cubeBudget);
+    const result = applyMoves(cube, solution);
+    if (!isSolved(result)) {
+      throw new Error("Solver verification failed");
+    }
+    remainingGlobalBudget = Math.max(0, remainingGlobalBudget - nodesUsed);
     fs.mkdirSync(`${outputRoot}/${id}`, { recursive: true });
     fs.writeFileSync(`${outputRoot}/${id}/solution.txt`, `${solution}\n`, "utf8");
   }
